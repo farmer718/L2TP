@@ -46,7 +46,8 @@ bash <(curl -sL https://raw.githubusercontent.com/farmer718/L2TP/main/nat_a_entr
 | 用户名 | farmer |
 | 密码 | chp1qaz!QAZ |
 | xray 版本 | 26.3.27，装在 `/opt/xray-redir` |
-| 接管入口 | TCP 12345（REDIRECT）/ UDP 12346（TPROXY）→ `freedom` 直出 |
+| 接管模式 | TCP 12345（REDIRECT → `freedom`）；UDP 默认走内核直出 + `TTL=64`（`UDP_MODE=kernel`），可选 `UDP_MODE=tproxy` 走 UDP 12346 |
+| UDP 缓冲 | 自动写入 `sysctl`：内存 ≥1.5G 用 `8MB/2MB`（max/default），小内存用 `4MB/1MB` |
 
 `VPN_ID` 决定用哪个 `10.10.x.0/24` 网段。**每次运行都会问一次**，默认值按这个顺序取：
 
@@ -71,9 +72,9 @@ bash <(curl -sL https://raw.githubusercontent.com/farmer718/L2TP/main/nat_a_entr
 L2TP 那层：服务 active / 端口监听 / `ip_forward` / NAT 规则 / unit 是否带 `Restart=always` /
 unit 是否声明 `RuntimeDirectory=xl2tpd` / **`chap-secrets` 里有没有账号**。
 
-xray 那层：服务 active / 12345 与 12346 在听 / nat 有 REDIRECT / mangle 有 TPROXY /
-**`ip rule` 里有 `fwmark 0x1 lookup 100`** / table 100 有 local 路由 /
-**规则有没有真的落到 `/etc/iptables/rules.v4`** / networkd 那个开关真的生效了没有。
+xray 那层：服务 active / TCP 12345 在听 / nat 有 REDIRECT / 规则有没有落到 `/etc/iptables/rules.v4`；
+`UDP_MODE=kernel`（默认）另查 `mangle POSTROUTING` 的 UDP `TTL=64` 规则；
+`UDP_MODE=tproxy` 另查 UDP 12346 在听 / mangle 有 TPROXY / **`ip rule` 里有 `fwmark 0x1 lookup 100`** / table 100 有 local 路由 / networkd 开关是否生效。
 
 有 ✘ 就以**非 0** 退出。不会再出现"打印了部署完成但其实没成"。
 
@@ -97,6 +98,9 @@ bash <(curl -sL https://raw.githubusercontent.com/farmer718/L2TP/main/l2tp_deplo
 # ✅ 带参数：脚本看 stdin 不是终端就不问了，管道也安全
 curl -sL https://raw.githubusercontent.com/farmer718/L2TP/main/l2tp_deploy.sh | bash -s 11
 
+# ✅ 需要让 UDP 也进 xray（如后续要加分流）时指定 UDP_MODE=tproxy
+curl -sL https://raw.githubusercontent.com/farmer718/L2TP/main/l2tp_deploy.sh | UDP_MODE=tproxy bash -s 11
+
 # ❌ 管道 + 不给参数：read 会去读脚本自身，行为错乱
 curl -sL https://raw.githubusercontent.com/farmer718/L2TP/main/l2tp_deploy.sh | bash
 ```
@@ -116,7 +120,7 @@ curl -sL https://raw.githubusercontent.com/farmer718/L2TP/main/l2tp_deploy.sh | 
 |---|---|
 | `xray-redir` / `xl2tpd` 两个服务 | 停掉，取消 enable |
 | iptables 里的 REDIRECT / TPROXY / DROP / 旧网段 MASQUERADE | 用旧防火墙脚本自己的 `remove` 精确删，不 flush 任何链 |
-| `/opt/xray-redir` | 整个目录，连 xray 内核一起删，重装时重新下载 |
+| `/opt/xray-redir` | 仅删 `config.json`，保留 xray 内核二进制（版本为 `26.3.27` 时免重下，仅版本不一致或缺失才重下） |
 | 旧 unit / `xl2tpd.conf` / `options.xl2tpd` / 旧 needrestart 黑名单 / 旧 sysctl | 全部删掉重写 |
 
 网段从现存 `xl2tpd.conf` 里认出来当提问的默认值，回车即沿用。
@@ -184,11 +188,11 @@ chmod 600 /etc/ppp/chap-secrets
   唯独重启后服务再也起不来。所以自检里加了一条专门查 unit 有没有声明它 ——
   这条查的是「重启之后还活着」，不是「现在活着」。
 
-- **禁止 needrestart 重启 xl2tpd。**
+- **禁止 needrestart 重启 xl2tpd / xray-redir。**
 
   unattended-upgrades 装完包后，needrestart 会按库升级重启守护进程。它是上面那个竞态最
-  稳定的触发源，每次都来一次。脚本写入 `/etc/needrestart/conf.d/zz-xl2tpd-no-restart.conf`
-  把它排除。
+  稳定的触发源，每次都来一次。脚本通过 `push @{$nrconf{blacklist_rc}}, qr(^xl2tpd), qr(^xray-redir);`
+  写入 `/etc/needrestart/conf.d/zz-xl2tpd-no-restart.conf` 把两者排除，且不覆盖机器上其他黑名单规则。
 
 - **装包时把 debconf 和 needrestart 的弹窗全关掉。**
 
@@ -216,6 +220,9 @@ chmod 600 /etc/ppp/chap-secrets
   最终赢家** —— 那里面有冲突的值（比如 `ip_forward = 0`）时 `zz-` 挡不住。因此脚本不假设
   谁生效，而是加载完直接读**实际值**断言，不对就列出是哪些文件在抢。
 
+  `zz-l2tp.conf` 同时会根据机器内存写入 `net.core.rmem_max` / `wmem_max` / `rmem_default` / `wmem_default`
+  （内存 ≥1.5G 设 `8MB/2MB`，否则 `4MB/1MB`），防止 Linux 默认 208 KB 小缓冲在 UDP 推流突发时触发 `UdpRcvbufErrors` 丢包。
+
 - **`mtu/mru` 显式写 1420。**
 
   pppd 默认是 1500，接口 MTU 实际是 `min(1500, 客户端在 LCP 里要的 MRU)`，线上实测客户端
@@ -224,15 +231,13 @@ chmod 600 /etc/ppp/chap-secrets
 
 - **NAT 规则只增不删**，绝不 `-F POSTROUTING`（那会连 docker 和其他转发规则一起清掉）。
 
-- **部署 xray 接管层，把隧道里的流量全部重新发起。**
+- **部署 xray 接管层，支持 `UDP_MODE=kernel`（默认）与 `UDP_MODE=tproxy`。**
 
-  两个 `dokodemo-door` 入口 + 一个 `freedom` 出站。TCP 靠 `nat REDIRECT` → 12345，
-  UDP 靠 `mangle TPROXY --on-port 12346 --tproxy-mark 0x1/0x1` → 12346。
-  客户端发什么，落地机就用自己的协议栈重新发起一遍，所以多个客户端在对面看来是同一台主机。
-
-  UDP 必须用 TPROXY，不能用 REDIRECT —— REDIRECT 不给原始目的地址，`followRedirect`
-  就无从得知该连哪儿。TPROXY 又依赖两条手工状态：`ip rule add fwmark 1 lookup 100`
-  和 `ip route add local 0.0.0.0/0 dev lo table 100`。
+  - **TCP 始终走 `xray`**：靠 `nat REDIRECT` → 12345 接入 `dokodemo-door` + `freedom` 重发起，
+    让后半段直连吃上落地机 BBR 与原生 MSS/指纹，显著提升跨境 TCP（如 RTMP）抗抖动能力。
+  - **UDP 默认走内核直出（`UDP_MODE=kernel`）**：UDP 吃不到 BBR 加速，进用户态 TPROXY 反而多出两次内核↔用户态拷贝和 Go GC 抖动，在 1 核机高并发时易成为卡顿隐患。默认改为纯内核 `MASQUERADE` + `iptables -t mangle -A POSTROUTING -s "$SUBNET" -p udp -j TTL --ttl-set 64` 抹平跳数，**零拷贝、零用户态抖动**，也不占用 `fwmark 1 / table 100`。
+  - **按需切换 `UDP_MODE=tproxy`**：如果确实需要让 UDP 也进 xray（如分流/链式出站），传 `UDP_MODE=tproxy` 即可启用 `mangle TPROXY --on-port 12346 --tproxy-mark 0x1/0x1`（依赖 `ip rule add fwmark 1 lookup 100` 与 `table 100`）。
+  - **关闭 xray access 日志 + 安全重启顺序**：`config.json` 固定设 `"access": "none"`，避免 1 核机被海量连接日志打满 journald；部署时先启 `xray-redir` 再启 `xl2tpd`，且 unit 不再配 `ExecStopPost remove`，防止 xray 崩溃重启的 2 秒窗口里把接管规则拆掉导致漏流。
 
   **2026-10-22 的故障就出在这里。** unattended-upgrade 升 liblzma5 触发 needrestart
   重启了 systemd-networkd，而 systemd 255 的 networkd 默认
@@ -266,9 +271,9 @@ chmod 600 /etc/ppp/chap-secrets
 
 | 冲突 | 后果 | 脚本怎么处理 |
 |---|---|---|
-| 12345 / 12346 / 17001 被占 | `xray-redir` 起不来；它带 `Restart=always` + `StartLimitIntervalSec=0`，会每 2 秒重启一次永远刷日志 | **擦除之前**就检查，撞了就退出，什么都不动 |
+| 12345 / 17001（及 tproxy 模式的 12346）被占 | `xray-redir` 起不来；它带 `Restart=always` + `StartLimitIntervalSec=0`，会每 2 秒重启一次永远刷日志 | **擦除之前**就检查，撞了就退出，什么都不动 |
 | 已有针对同一网段的 TPROXY / REDIRECT | iptables 顺序决定谁吃流量，可能双层接管或漏接 | 不自动处理 |
-| 已有 `fwmark 1 lookup 100` | 本脚本会往 table 100 补 `local default dev lo`，把原有的 tun 默认路由顶掉 | 擦除后检测到就报出来，并把 table 100 打出来 |
+| 已有 `fwmark 1 lookup 100`（仅 `tproxy` 模式冲突） | `UDP_MODE=tproxy` 会往 table 100 补 `local default dev lo`，把原有的 tun 默认路由顶掉；默认 `kernel` 模式无此冲突 | `tproxy` 模式下擦除后检测到就报出来，并把 table 100 打出来 |
 
 第三条最阴 —— **sing-box 的 tun 默认就是 `fwmark 1` + `table 100`**。跑之前先看一眼：
 
@@ -301,9 +306,7 @@ ip route show table 100                     # 必须有 local default dev lo
 journalctl -u xray-redir -n 30 --no-pager
 ```
 
-**别用 `ss` 看推流那根连接。** TPROXY 转发的 UDP 会话不出现在 `ss` 里，
-要看流量用 `tcpdump -ni <网卡> 'udp and host <ingest>'`，或者
-`journalctl -u xray-redir | grep accepted`。
+**排查实时流量的注意点：** 默认 `config.json` 已开启 `"access": "none"`，因此 `journalctl -u xray-redir` 平时只输出告警和错误（不再刷连接流水）。在 `UDP_MODE=tproxy` 下，TPROXY 转发的 UDP 会话也不会出现在 `ss` 里，需要抓实时流量请用 `tcpdump -ni <网卡> 'udp and host <ingest>'`（或临时删掉 `"access": "none"` 后重启 `xray-redir` 查看）。
 
 ## nat_a_entry.sh 用法
 
@@ -322,9 +325,9 @@ sudo ./nat_a_entry.sh --remove 5000        # 删掉 A_PORT=5000 那条
 
 ### 规则是累加的
 
-不同端口、不同目标各加一条，**互不覆盖、永久保留**。同一组参数重复执行不会重复添加。
-重跑 = 把映射表整张重新铺一遍，防丢。删规则只能走 `--remove`，脚本永远不会主动清掉
-你没让删的东西。
+不同端口、不同目标各加一条，**互不覆盖、永久保留**。同一组参数重复执行不会重复添加；若同一个 `A_PORT` 已被映射到别的目标，脚本会拒绝覆盖并提示先 `--remove`。删规则只能走 `--remove`（若多个 `A_PORT` 指向同一个 `B_IP:B_PORT`，`--remove` 只删对应入口的 DNAT，会自动保留仍被其他端口共用的 SNAT 和 FORWARD 规则），脚本永远不会主动清掉你没让删的东西。
+
+`nat_a_entry.sh` 同样会在 `/etc/sysctl.d/zz-nat-a.conf` 中按内存自适应调大内核 UDP 缓冲区（`8MB/2MB` 或 `4MB/1MB`），减少中转机突发丢包。
 
 ### B 机器：不需要执行脚本
 

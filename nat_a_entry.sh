@@ -63,13 +63,17 @@ apply_mapping() {   # $1=A_PORT $2=B_IP $3=B_PORT
     add_rule filter FORWARD  -p udp -s "$b" --sport "$p" -m comment --comment "$TAG" -j ACCEPT
 }
 
-remove_mapping() {   # $1=A_PORT $2=B_IP $3=B_PORT
+remove_mapping() {   # $1=A_PORT $2=B_IP $3=B_PORT（调用前应先执行 map_del）
     local a=$1 b=$2 p=$3
     step "拆映射：A:${a}  →  ${b}:${p}"
     del_rule nat PREROUTING  -p udp --dport "$a" -m comment --comment "$TAG" -j DNAT --to-destination "${b}:${p}"
-    del_rule nat POSTROUTING -p udp -d "$b" --dport "$p" -m comment --comment "$TAG" -j MASQUERADE
-    del_rule filter FORWARD  -p udp -d "$b" --dport "$p" -m comment --comment "$TAG" -j ACCEPT
-    del_rule filter FORWARD  -p udp -s "$b" --sport "$p" -m comment --comment "$TAG" -j ACCEPT
+    if map_has_target "$b" "$p"; then
+        warn "仍有其他端口映射到 ${b}:${p}，保留公用 SNAT/FORWARD 规则"
+    else
+        del_rule nat POSTROUTING -p udp -d "$b" --dport "$p" -m comment --comment "$TAG" -j MASQUERADE
+        del_rule filter FORWARD  -p udp -d "$b" --dport "$p" -m comment --comment "$TAG" -j ACCEPT
+        del_rule filter FORWARD  -p udp -s "$b" --sport "$p" -m comment --comment "$TAG" -j ACCEPT
+    fi
 }
 
 # ---------------------------------------------------------------- 映射表
@@ -79,6 +83,14 @@ map_list() { [[ -r $MAPFILE ]] && grep -vE '^[[:space:]]*(#|$)' "$MAPFILE" || tr
 map_has() {   # $1=A_PORT $2=B_IP $3=B_PORT
     map_list | awk -v a="$1" -v b="$2" -v p="$3" \
         '$1==a && $2==b && $3==p {f=1} END{exit !f}'
+}
+
+map_has_target() {   # $1=B_IP $2=B_PORT
+    map_list | awk -v b="$1" -v p="$2" '$2==b && $3==p {f=1} END{exit !f}'
+}
+
+map_port_target() {  # $1=A_PORT -> 输出 B_IP:B_PORT
+    map_list | awk -v a="$1" '$1==a {print $2 ":" $3; exit}'
 }
 
 map_add() {
@@ -133,10 +145,15 @@ if [[ ${1:-} == --remove ]]; then
     # 留下"表里没有、线上还在"的静默不一致。先讲清楚。
     command -v iptables >/dev/null 2>&1 \
         || warn "这台机器上没有 iptables —— 映射表会删掉，但线上残留的规则删不掉，得手工清"
+    targets=()
     while read -r b p; do
-        [[ -n $b && -n $p ]] && remove_mapping "$2" "$b" "$p"
+        [[ -n $b && -n $p ]] && targets+=("${b} ${p}")
     done < <(map_list | awk -v a="$2" '$1==a {print $2, $3}')
     map_del "$2"
+    for bp in "${targets[@]}"; do
+        read -r b p <<< "$bp"
+        remove_mapping "$2" "$b" "$p"
+    done
     netfilter-persistent save >/dev/null 2>&1 || true
     ok "已从映射表移除 A_PORT=$2"
     exit 0
@@ -161,6 +178,13 @@ if [[ $NEW_MAP == 0 && ! -s $MAPFILE ]]; then
     read -rp "请输入B目标UDP端口: " B_PORT
     chk_all "$A_PORT" "$B_IP" "$B_PORT"
     NEW_MAP=1
+fi
+
+if [[ $NEW_MAP == 1 ]]; then
+    existing="$(map_port_target "$A_PORT")"
+    if [[ -n $existing && $existing != "${B_IP}:${B_PORT}" ]]; then
+        die "A_PORT=${A_PORT} 已被映射到 ${existing}，请先执行 $0 --remove ${A_PORT}"
+    fi
 fi
 
 # 预演条数：现在几条，写完几条。map_add 在下面才执行，所以不能直接 map_list | wc -l
@@ -211,13 +235,26 @@ else
     ok "依赖已装好"
 fi
 
-# ---------------------------------------------------------------- 1. IP 转发
+# ---------------------------------------------------------------- 1. IP 转发与 UDP 缓冲
 
-step "开启 IP 转发"
+step "开启 IP 转发与 UDP 缓冲"
 
-cat > "$SYSCTL_CONF" <<'EOF'
+MEM_KB="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)"
+if [[ $MEM_KB =~ ^[0-9]+$ ]] && (( MEM_KB >= 1500000 )); then
+    UDP_BUF_MAX=8388608
+    UDP_BUF_DEF=2097152
+else
+    UDP_BUF_MAX=4194304
+    UDP_BUF_DEF=1048576
+fi
+
+cat > "$SYSCTL_CONF" <<EOF
 # 由 nat_a_entry.sh 管理，请勿手工编辑
 net.ipv4.ip_forward = 1
+net.core.rmem_max = ${UDP_BUF_MAX}
+net.core.wmem_max = ${UDP_BUF_MAX}
+net.core.rmem_default = ${UDP_BUF_DEF}
+net.core.wmem_default = ${UDP_BUF_DEF}
 EOF
 
 sysctl --system >/dev/null 2>&1 \
@@ -227,6 +264,15 @@ if [[ "$(sysctl -n net.ipv4.ip_forward)" == 1 ]]; then
     ok "ip_forward = 1（已持久化到 $SYSCTL_CONF）"
 else
     bad "ip_forward 没生效"
+fi
+
+CUR_RMEM="$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)"
+CUR_WMEM="$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)"
+if [[ $CUR_RMEM =~ ^[0-9]+$ && $CUR_WMEM =~ ^[0-9]+$ ]] \
+   && (( CUR_RMEM >= UDP_BUF_MAX && CUR_WMEM >= UDP_BUF_MAX )); then
+    ok "UDP 缓冲生效（rmem/wmem max=$((UDP_BUF_MAX/1048576))MB, default=$((UDP_BUF_DEF/1048576))MB）"
+else
+    warn "UDP 缓冲未达预期（当前 rmem_max=${CUR_RMEM} wmem_max=${CUR_WMEM}，预期 >=${UDP_BUF_MAX}）"
 fi
 
 # ---------------------------------------------------------------- 2. 铺规则

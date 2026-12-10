@@ -4,6 +4,7 @@
 #
 #   sudo ./l2tp_deploy.sh             交互：问一次 VPN_ID，回车沿用当前网段
 #   sudo ./l2tp_deploy.sh 12          直接指定 VPN_ID
+#   sudo UDP_MODE=tproxy ./l2tp_deploy.sh  切回 UDP TPROXY 模式（默认 kernel）
 #   sudo DRY_RUN=1 ./l2tp_deploy.sh   只打印计划，不动手
 #
 # 三条例规：
@@ -41,6 +42,7 @@ TCP_PORT=12345
 UDP_PORT=12346
 
 DRY_RUN=${DRY_RUN:-0}
+UDP_MODE=${UDP_MODE:-kernel}
 FAIL=0
 
 # ---------------------------------------------------------------- 输出
@@ -117,6 +119,10 @@ sweep_tagged_masq() {   # 输出：删掉的条数
 # ---------------------------------------------------------------- 前置检查
 
 [[ $EUID -eq 0 ]] || die "请用 root 执行：sudo $0"
+case "$UDP_MODE" in
+    kernel|tproxy) ;;
+    *) die "UDP_MODE 只能是 kernel 或 tproxy，收到：$UDP_MODE" ;;
+esac
 
 # ---------------------------------------------------------------- 收集 VPN_ID
 
@@ -218,7 +224,13 @@ echo " 服务端 IP  : ${LOCAL_IP}"
 echo " 客户端池   : ${IP_RANGE}"
 echo " L2TP 端口  : ${L2TP_PORT}  (UDP)"
 echo " MTU / MRU  : ${MTU}"
-echo " xray 入口  : TCP ${TCP_PORT} (REDIRECT) / UDP ${UDP_PORT} (TPROXY)"
+if [[ $UDP_MODE == tproxy ]]; then
+    echo " xray 入口  : TCP ${TCP_PORT} (REDIRECT) / UDP ${UDP_PORT} (TPROXY)"
+    echo " UDP 模式   : tproxy（xray UDP ${UDP_PORT} 接管）"
+else
+    echo " xray 入口  : TCP ${TCP_PORT} (REDIRECT)"
+    echo " UDP 模式   : kernel（内核直出 + TTL=64，零用户态拷贝）"
+fi
 for _old in $OLD_NETS; do
     if [[ $_old != "$VPN_CIDR" ]]; then
         echo " ⚠ 旧网段   : ${_old}  →  本次改成 ${VPN_CIDR}（旧规则先删掉）"
@@ -238,7 +250,10 @@ echo "=========================================="
 # 所以放在擦除之前查，撞了就什么都不动直接退。
 step "检查端口占用"
 
-for p in "$L2TP_PORT" "$TCP_PORT" "$UDP_PORT"; do
+CHECK_PORTS=("$L2TP_PORT" "$TCP_PORT")
+[[ $UDP_MODE == tproxy ]] && CHECK_PORTS+=("$UDP_PORT")
+
+for p in "${CHECK_PORTS[@]}"; do
     owner="$(ss -lntup 2>/dev/null | grep -E "[:.]${p}[[:space:]]" | head -n1 || true)"
     if [[ -z $owner ]]; then
         continue
@@ -263,7 +278,7 @@ for p in "$L2TP_PORT" "$TCP_PORT" "$UDP_PORT"; do
             ;;
     esac
 done
-ok "${L2TP_PORT} / ${TCP_PORT} / ${UDP_PORT} 检查完毕"
+ok "${CHECK_PORTS[*]} 检查完毕"
 
 if [[ $DRY_RUN == 1 ]]; then
     echo
@@ -313,7 +328,7 @@ warn "chap-secrets 没动（要保留账号）；有重复账号的话自己看�
 # sing-box 的 tun 默认就用 fwmark 1 + table 100，撞上会出事：本脚本会往同一个表里
 # 补一条 local default dev lo，把它原来的 tun 默认路由顶掉。
 # 只报不拦 —— 擦除已经做完了，拦下来也回不去。
-if has_out 'fwmark 0x1 lookup 100' ip rule show; then
+if [[ $UDP_MODE == tproxy ]] && has_out 'fwmark 0x1 lookup 100' ip rule show; then
     warn "ip rule 里还有 fwmark 1 lookup 100 —— 不是本脚本的（本脚本的刚被删掉）"
     warn "可能来自别的透明代理（sing-box tun 默认就是 fwmark 1 + table 100）"
     warn "table 100 现在的内容，脚本会往里加 local default dev lo："
@@ -351,11 +366,24 @@ ok "xl2tpd / ppp / iptables-persistent / curl / unzip 就位"
 
 step "内核参数"
 
-cat > "$SYSCTL_CONF" <<'EOF'
+MEM_KB="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)"
+if [[ $MEM_KB =~ ^[0-9]+$ ]] && (( MEM_KB >= 1500000 )); then
+    UDP_BUF_MAX=8388608
+    UDP_BUF_DEF=2097152
+else
+    UDP_BUF_MAX=4194304
+    UDP_BUF_DEF=1048576
+fi
+
+cat > "$SYSCTL_CONF" <<EOF
 # 由 l2tp_deploy.sh 管理，请勿手工编辑
 net.ipv4.ip_forward = 1
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
+net.core.rmem_max = ${UDP_BUF_MAX}
+net.core.wmem_max = ${UDP_BUF_MAX}
+net.core.rmem_default = ${UDP_BUF_DEF}
+net.core.wmem_default = ${UDP_BUF_DEF}
 EOF
 
 # 镜像里别的 sysctl 文件可能有错，会让 --system 返回非零；算数的是下面的实际值。
@@ -375,6 +403,17 @@ if [[ "$(sysctl -n net.ipv4.tcp_congestion_control)" == bbr ]]; then
     ok "BBR 生效（落地→对端那段走 BBR，跨洋丢包时比客户端自己扛更快）"
 else
     warn "BBR 没生效（内核 <4.9 或模块缺失？不影响 L2TP，但没加速）"
+fi
+
+CUR_RMEM="$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)"
+CUR_WMEM="$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)"
+if [[ $CUR_RMEM =~ ^[0-9]+$ && $CUR_WMEM =~ ^[0-9]+$ ]] \
+   && (( CUR_RMEM >= UDP_BUF_MAX && CUR_WMEM >= UDP_BUF_MAX )); then
+    ok "UDP 缓冲生效（rmem/wmem max=$((UDP_BUF_MAX/1048576))MB, default=$((UDP_BUF_DEF/1048576))MB）"
+else
+    warn "UDP 缓冲未达预期（当前 rmem_max=${CUR_RMEM} wmem_max=${CUR_WMEM}，预期 >=${UDP_BUF_MAX}）"
+    grep -rl '^[[:space:]]*net\.core\.[rw]mem_' /etc/sysctl.conf /etc/sysctl.d 2>/dev/null \
+        | sed 's/^/        /' || true
 fi
 
 # ---------------------------------------------------------------- 4. L2TP 配置
@@ -409,7 +448,8 @@ lcp-echo-interval 30
 lcp-echo-failure 4
 EOF
 chmod 600 "$PPP_CONF"
-ok "xl2tpd.conf（port=${L2TP_PORT}）+ options.xl2tpd（mtu/mru ${MTU}）"
+conf_set VPN_ID "$VPN_ID"
+ok "xl2tpd.conf（port=${L2TP_PORT}）+ options.xl2tpd（mtu/mru ${MTU}），已记录 VPN_ID=${VPN_ID} 到 $VPN_ID_FILE"
 
 # chap-secrets 按【有效账号数】判：有账号就一个字不动。
 # （坑的形状：ppp 包装完就自带一份只有注释的 chap-secrets，80 字节、非空，
@@ -471,15 +511,13 @@ ok "unit 已生效：$FRAG"
 
 # ---------------------------------------------------------------- 6. needrestart
 
-step "禁止 needrestart 重启 xl2tpd"
+step "禁止 needrestart 重启 xl2tpd / xray-redir"
 
 mkdir -p /etc/needrestart/conf.d
 cat > "$NR_CONF" <<'EOF'
-# xl2tpd 是 L2TP 落地服务，重启会掐断所有在线隧道。
-# 它由 systemd (Restart=always) 负责兜底，needrestart 不要碰。
-$nrconf{blacklist_rc} = [
-    qr(^xl2tpd),
-];
+# xl2tpd / xray-redir 是 L2TP 落地服务，重启会掐断在线隧道或造成短暂漏接管。
+# 由 systemd (Restart=always) 负责兜底，needrestart 不要碰。
+push @{$nrconf{blacklist_rc}}, qr(^xl2tpd), qr(^xray-redir);
 EOF
 ok "已写入 $NR_CONF"
 
@@ -572,12 +610,14 @@ else
     ok "xray 已安装：$("$XRAY_DIR/xray" version 2>/dev/null | awk 'NR==1')"
 fi
 
-# ---- 7.2 配置：两个 dokodemo-door 入口 + freedom 直出
+# ---- 7.2 配置：dokodemo-door 入口 + freedom 直出（默认仅接管 TCP，UDP 走内核零拷贝）
 # followRedirect 让入口直接从 socket 取原始目的地址（REDIRECT 取 SO_ORIGINAL_DST，
 # TPROXY 取本地路由），freedom 再按这个地址重新发起连接。
-cat > "$XRAY_DIR/config.json" <<EOF
+# access=none 避免高并发推流时每条连接刷 journald 吃满单核 CPU。
+if [[ $UDP_MODE == tproxy ]]; then
+    cat > "$XRAY_DIR/config.json" <<EOF
 {
-  "log": { "loglevel": "warning" },
+  "log": { "access": "none", "loglevel": "warning" },
   "inbounds": [
     {
       "tag": "tcp-redir",
@@ -599,7 +639,26 @@ cat > "$XRAY_DIR/config.json" <<EOF
   "outbounds": [ { "protocol": "freedom", "tag": "direct" } ]
 }
 EOF
-ok "config.json（TCP ${TCP_PORT} / UDP ${UDP_PORT}）"
+    ok "config.json（TCP ${TCP_PORT} / UDP ${UDP_PORT}，access=none）"
+else
+    cat > "$XRAY_DIR/config.json" <<EOF
+{
+  "log": { "access": "none", "loglevel": "warning" },
+  "inbounds": [
+    {
+      "tag": "tcp-redir",
+      "listen": "0.0.0.0",
+      "port": ${TCP_PORT},
+      "protocol": "dokodemo-door",
+      "settings": { "network": "tcp", "followRedirect": true },
+      "streamSettings": { "sockopt": { "tproxy": "redirect" } }
+    }
+  ],
+  "outbounds": [ { "protocol": "freedom", "tag": "direct" } ]
+}
+EOF
+    ok "config.json（仅 TCP ${TCP_PORT}，UDP_MODE=kernel，access=none）"
+fi
 
 # ---- 7.3 防火墙脚本：网段在本机算好写死，不靠运行时猜
 {
@@ -612,6 +671,7 @@ ok "config.json（TCP ${TCP_PORT} / UDP ${UDP_PORT}）"
     printf 'SUBNET=%q\n'   "$VPN_CIDR"
     printf 'TCP_PORT=%s\n'  "$TCP_PORT"
     printf 'UDP_PORT=%s\n'  "$UDP_PORT"
+    printf 'UDP_MODE=%q\n'  "$UDP_MODE"
     cat <<'BODY'
 
 apply_one() {
@@ -630,26 +690,36 @@ apply() {
   apply_one nat PREROUTING -s "$SUBNET" -d 10.0.0.0/8 -j RETURN
   apply_one nat PREROUTING -s "$SUBNET" -p tcp -j REDIRECT --to-ports "$TCP_PORT"
 
-  # UDP -> TPROXY（UDP 的 REDIRECT 拿不到原始目的地址，只能用 TPROXY）
-  apply_one mangle PREROUTING -s "$SUBNET" -m addrtype --dst-type LOCAL -j RETURN
-  apply_one mangle PREROUTING -s "$SUBNET" -d 10.0.0.0/8 -j RETURN
-  apply_one mangle PREROUTING -s "$SUBNET" -p udp -j TPROXY --on-port "$UDP_PORT" --tproxy-mark 0x1/0x1
-
-  # 两个监听端口只对隧道内开放
-  apply_one filter INPUT -p udp --dport "$UDP_PORT" ! -s "$SUBNET" -j DROP
+  # TCP 监听端口只对隧道内开放
   apply_one filter INPUT -p tcp --dport "$TCP_PORT" ! -s "$SUBNET" -j DROP
 
-  # TPROXY 的落地条件：mark 0x1 的包查 table 100，table 100 里 default 指向本机 lo。
-  ip rule show | grep -q 'fwmark 0x1 lookup 100' || ip rule add fwmark 1 lookup 100
-  # 实际显示是 `local default dev lo`，不是 `local 0.0.0.0/0`；两种都认。
-  ip route show table 100 2>/dev/null | grep -qE '^(local default|local 0\.0\.0\.0/0)' \
-    || ip route add local 0.0.0.0/0 dev lo table 100
+  if [[ ${UDP_MODE:-tproxy} == tproxy ]]; then
+    # UDP -> TPROXY（UDP 的 REDIRECT 拿不到原始目的地址，只能用 TPROXY）
+    apply_one mangle PREROUTING -s "$SUBNET" -m addrtype --dst-type LOCAL -j RETURN
+    apply_one mangle PREROUTING -s "$SUBNET" -d 10.0.0.0/8 -j RETURN
+    apply_one mangle PREROUTING -s "$SUBNET" -p udp -j TPROXY --on-port "$UDP_PORT" --tproxy-mark 0x1/0x1
+
+    apply_one filter INPUT -p udp --dport "$UDP_PORT" ! -s "$SUBNET" -j DROP
+
+    # TPROXY 的落地条件：mark 0x1 的包查 table 100，table 100 里 default 指向本机 lo。
+    ip rule show | grep -q 'fwmark 0x1 lookup 100' || ip rule add fwmark 1 lookup 100
+    # 实际显示是 `local default dev lo`，不是 `local 0.0.0.0/0`；两种都认。
+    ip route show table 100 2>/dev/null | grep -qE '^(local default|local 0\.0\.0\.0/0)' \
+      || ip route add local 0.0.0.0/0 dev lo table 100
+  else
+    # UDP_MODE=kernel：不进用户态 xray，仅把出站 UDP 的 TTL 统一成 64 以抹平多跳特征。
+    if ! apply_one mangle POSTROUTING -s "$SUBNET" -p udp -j TTL --ttl-set 64 2>/dev/null; then
+      echo "WARN: 内核不支持 xt_HL (TTL target)，跳过 UDP TTL=64 重写" >&2
+    fi
+  fi
 }
 
 remove() {
   del_one nat PREROUTING -s "$SUBNET" -p tcp -j REDIRECT --to-ports "$TCP_PORT"
   del_one nat PREROUTING -s "$SUBNET" -d 10.0.0.0/8 -j RETURN
   del_one nat PREROUTING -s "$SUBNET" -m addrtype --dst-type LOCAL -j RETURN
+
+  del_one mangle POSTROUTING -s "$SUBNET" -p udp -j TTL --ttl-set 64 2>/dev/null || true
 
   del_one mangle PREROUTING -s "$SUBNET" -p udp -j TPROXY --on-port "$UDP_PORT" --tproxy-mark 0x1/0x1
   del_one mangle PREROUTING -s "$SUBNET" -d 10.0.0.0/8 -j RETURN
@@ -658,16 +728,19 @@ remove() {
   del_one filter INPUT -p udp --dport "$UDP_PORT" ! -s "$SUBNET" -j DROP
   del_one filter INPUT -p tcp --dport "$TCP_PORT" ! -s "$SUBNET" -j DROP
 
-  ip rule del fwmark 1 lookup 100 2>/dev/null || true
-  ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null || true
+  if [[ ${UDP_MODE:-tproxy} == tproxy ]]; then
+    ip rule del fwmark 1 lookup 100 2>/dev/null || true
+    ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null || true
+  fi
 }
 
 status() {
-  echo "--- nat PREROUTING ---";    iptables -t nat -S PREROUTING
-  echo "--- mangle PREROUTING ---"; iptables -t mangle -S PREROUTING
-  echo "--- filter INPUT ---";      iptables -t filter -S INPUT
-  echo "--- ip rule ---";           ip rule show
-  echo "--- table 100 ---";         ip route show table 100
+  echo "--- nat PREROUTING ---";     iptables -t nat -S PREROUTING
+  echo "--- mangle PREROUTING ---";  iptables -t mangle -S PREROUTING
+  echo "--- mangle POSTROUTING ---"; iptables -t mangle -S POSTROUTING
+  echo "--- filter INPUT ---";       iptables -t filter -S INPUT
+  echo "--- ip rule ---";            ip rule show
+  echo "--- table 100 ---";          ip route show table 100
 }
 
 case "${1:-}" in
@@ -697,7 +770,8 @@ StartLimitIntervalSec=0
 Type=simple
 ExecStartPre=/usr/local/sbin/l2tp-redir-firewall.sh apply
 ExecStart=/opt/xray-redir/xray run -c /opt/xray-redir/config.json
-ExecStopPost=/usr/local/sbin/l2tp-redir-firewall.sh remove
+# 不配 ExecStopPost remove：防止 xray 意外崩溃重启的 2 秒窗口里把接管规则拆掉导致流量裸出；
+# 显式清理在 l2tp_deploy.sh 擦除步骤或手工执行 l2tp-redir-firewall.sh remove 时完成。
 Restart=always
 RestartSec=2
 LimitNOFILE=65535
@@ -720,8 +794,9 @@ add_rule nat POSTROUTING -s "$VPN_CIDR" -m comment --comment "$TAG" -j MASQUERAD
 
 step "启动服务"
 
-systemctl restart xl2tpd || bad "systemctl restart xl2tpd 失败 —— 见下面自检和日志"
+# 先起 xray-redir 再起 xl2tpd，与 unit 里的 Before=xl2tpd.service 保持一致，避免窗口期漏接管。
 systemctl restart xray-redir || bad "systemctl restart xray-redir 失败 —— journalctl -u xray-redir -n 50"
+systemctl restart xl2tpd || bad "systemctl restart xl2tpd 失败 —— 见下面自检和日志"
 
 # ---------------------------------------------------------------- 10. 持久化
 
@@ -745,7 +820,9 @@ step "锁定 networkd（策略规则不再被清）"
 # table 100 的路由还在，于是只剩"路由对、规则没了"的半死状态 ——
 # 包被 mark 了却没有规则查 table 100，从主表用公网地址出去，回包对不上。
 # 表现是 UDP 全死、TCP 全活（TCP 走 iptables REDIRECT，networkd 不碰 iptables）。
-if systemctl is-active --quiet systemd-networkd; then
+if [[ $UDP_MODE != tproxy ]]; then
+    ok "UDP_MODE=kernel 不依赖 fwmark 策略路由，无需锁定 networkd"
+elif systemctl is-active --quiet systemd-networkd; then
     mkdir -p /etc/systemd/networkd.conf.d
     cat > "$NETD_CONF" <<'EOF'
 # 由 l2tp_deploy.sh 管理，请勿手工编辑
@@ -810,11 +887,19 @@ else
     [[ -c /dev/ppp ]] || printf '      ↳ 没有 /dev/ppp —— modprobe ppp_generic\n'
 fi
 
-if has_out -E "[:.]${TCP_PORT}[[:space:]]" ss -lnt \
-   && has_out -E "[:.]${UDP_PORT}[[:space:]]" ss -lun; then
-    ok "xray 在听 TCP ${TCP_PORT} / UDP ${UDP_PORT}"
+if [[ $UDP_MODE == tproxy ]]; then
+    if has_out -E "[:.]${TCP_PORT}[[:space:]]" ss -lnt \
+       && has_out -E "[:.]${UDP_PORT}[[:space:]]" ss -lun; then
+        ok "xray 在听 TCP ${TCP_PORT} / UDP ${UDP_PORT}"
+    else
+        bad "xray 的入口端口没在听（config.json 或进程有问题）"
+    fi
 else
-    bad "xray 的入口端口没在听（config.json 或进程有问题）"
+    if has_out -E "[:.]${TCP_PORT}[[:space:]]" ss -lnt; then
+        ok "xray 在听 TCP ${TCP_PORT}（UDP 走内核直出）"
+    else
+        bad "xray 的 TCP 入口端口 ${TCP_PORT} 没在听（config.json 或进程有问题）"
+    fi
 fi
 
 if has_out -F "--to-ports ${TCP_PORT}" iptables -t nat -S PREROUTING; then
@@ -823,39 +908,56 @@ else
     bad "nat PREROUTING 缺 REDIRECT"
 fi
 
-if has_out -F "--on-port ${UDP_PORT}" iptables -t mangle -S PREROUTING; then
-    ok "mangle PREROUTING 有 TPROXY → ${UDP_PORT}"
+if [[ $UDP_MODE == tproxy ]]; then
+    if has_out -F "--on-port ${UDP_PORT}" iptables -t mangle -S PREROUTING; then
+        ok "mangle PREROUTING 有 TPROXY → ${UDP_PORT}"
+    else
+        bad "mangle PREROUTING 缺 TPROXY"
+    fi
+
+    # 这两条查的是【重启之后还在不在】，不是【现在在不在】。
+    if has_out 'fwmark 0x1 lookup 100' ip rule show; then
+        ok "ip rule 有 fwmark 0x1 lookup 100"
+    else
+        bad "ip rule 缺 fwmark 0x1 lookup 100 —— UDP 会被打到公网出口，回包对不上"
+        printf '      ↳ %s apply 补一条，并确认 networkd 那个配置真的生效了\n' "$REDIR_SH"
+    fi
+
+    if has_out -E '^(local default|local 0\.0\.0\.0/0)' ip route show table 100; then
+        ok "table 100 有 local 路由"
+    else
+        bad "table 100 缺 local 路由 —— mark 过的包无处可去"
+    fi
 else
-    bad "mangle PREROUTING 缺 TPROXY"
+    if has_out -F "--ttl-set 64" iptables -t mangle -S POSTROUTING; then
+        ok "mangle POSTROUTING 有 UDP TTL=64 重写"
+    else
+        warn "mangle POSTROUTING 没有 TTL=64 规则（内核可能缺少 xt_HL 模块，不影响基本连通）"
+    fi
 fi
 
-# 这两条查的是【重启之后还在不在】，不是【现在在不在】。
-if has_out 'fwmark 0x1 lookup 100' ip rule show; then
-    ok "ip rule 有 fwmark 0x1 lookup 100"
-else
-    bad "ip rule 缺 fwmark 0x1 lookup 100 —— UDP 会被打到公网出口，回包对不上"
-    printf '      ↳ $REDIR_SH apply 补一条，并确认 networkd 那个配置真的生效了\n'
-fi
-
-if has_out -E '^(local default|local 0\.0\.0\.0/0)' ip route show table 100; then
-    ok "table 100 有 local 路由"
-else
-    bad "table 100 缺 local 路由 —— mark 过的包无处可去"
-fi
-
-if grep -q "$VPN_CIDR" <(iptables -t nat -S POSTROUTING 2>/dev/null); then
+if has_out -F "$VPN_CIDR" iptables -t nat -S POSTROUTING; then
     ok "NAT MASQUERADE 在位"
 else
     bad "NAT MASQUERADE 不在位"
 fi
 
-if grep -q 'fwmark\|--to-ports' /etc/iptables/rules.v4 2>/dev/null; then
-    ok "规则已落到 /etc/iptables/rules.v4（重启后开机即接管，不会漏）"
+if [[ $UDP_MODE == tproxy ]]; then
+    if grep -q 'fwmark' /etc/iptables/rules.v4 2>/dev/null \
+       && grep -q -- '--to-ports' /etc/iptables/rules.v4 2>/dev/null; then
+        ok "规则已落到 /etc/iptables/rules.v4（重启后开机即接管，不会漏）"
+    else
+        bad "rules.v4 里缺接管规则 —— 重启后开机窗口内流量会直接出网"
+    fi
 else
-    bad "rules.v4 里没有接管规则 —— 重启后开机窗口内流量会直接出网"
+    if grep -q -- '--to-ports' /etc/iptables/rules.v4 2>/dev/null; then
+        ok "规则已落到 /etc/iptables/rules.v4（重启后开机即接管，不会漏）"
+    else
+        bad "rules.v4 里缺 REDIRECT 规则 —— 重启后开机窗口内 TCP 流量会直接出网"
+    fi
 fi
 
-if systemctl is-active --quiet systemd-networkd; then
+if [[ $UDP_MODE == tproxy ]] && systemctl is-active --quiet systemd-networkd; then
     if has_out '^ManageForeignRoutingPolicyRules=no' \
             systemd-analyze cat-config systemd/networkd.conf; then
         ok "networkd 不会清理外来策略规则（重启/升级后 fwmark 规则不再丢）"
@@ -901,10 +1003,17 @@ if [[ $FAIL -eq 0 ]]; then
     echo "  服务端   : ${LOCAL_IP}"
     echo "  客户端池 : ${IP_RANGE}"
     echo "  L2TP     : UDP ${L2TP_PORT}"
-    echo "  接管     : TCP ${TCP_PORT} / UDP ${UDP_PORT} → xray → freedom"
-    echo
-    echo "客户端拨上后，所有 IPv4 流量都会被 xray 接住从这台机器重新发起。"
-    echo "重启后照样生效：iptables 落盘 + xray-redir 开机补 ip rule + networkd 不清理。"
+    if [[ $UDP_MODE == tproxy ]]; then
+        echo "  接管     : TCP ${TCP_PORT} / UDP ${UDP_PORT} → xray → freedom"
+        echo
+        echo "客户端拨上后，所有 IPv4 流量都会被 xray 接住从这台机器重新发起。"
+        echo "重启后照样生效：iptables 落盘 + xray-redir 开机补 ip rule + networkd 不清理。"
+    else
+        echo "  接管     : TCP ${TCP_PORT} → xray → freedom；UDP → 内核直出 + TTL=64"
+        echo
+        echo "客户端拨上后，TCP 走 xray BBR 重发起，UDP 走内核零拷贝转发（无用户态抖动）。"
+        echo "重启后照样生效：iptables 落盘 + xray-redir 开机补接管规则。"
+    fi
 else
     printf '\033[31m部署有问题，见上面 ✘ 的项\033[0m\n' >&2
     exit 1
