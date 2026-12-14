@@ -31,6 +31,9 @@ CHAP_SECRETS=/etc/ppp/chap-secrets
 UNIT=/etc/systemd/system/xl2tpd.service
 NR_CONF=/etc/needrestart/conf.d/zz-xl2tpd-no-restart.conf
 SYSCTL_CONF=/etc/sysctl.d/zz-l2tp.conf
+CONNTRACK_MOD_CONF=/etc/modules-load.d/conntrack.conf
+L2TP_MOD_CONF=/etc/modules-load.d/l2tp.conf
+JOURNALD_CONF=/etc/systemd/journald.conf.d/99-l2tp-limit.conf
 
 # xray 接管层
 XRAY_DIR=/opt/xray-redir
@@ -298,6 +301,7 @@ if [[ -x $REDIR_SH ]]; then
     "$REDIR_SH" remove >/dev/null 2>&1 || true
     ok "已用旧脚本撤掉 REDIRECT/TPROXY/ip rule"
 fi
+command -v nft >/dev/null 2>&1 && nft delete table ip l2tp_ttl 2>/dev/null || true
 
 # NAT：分两路删。
 # 带标签的（本脚本）按标签全删 —— 网段换了、记录丢了都不要紧，标签在就能删掉。
@@ -316,6 +320,7 @@ if [[ -n $OLD_NETS ]]; then
 fi
 
 rm -f "$XRAY_UNIT" "$REDIR_SH" "$UNIT" "$XL_CONF" "$PPP_CONF" "$NR_CONF" "$SYSCTL_CONF"
+rm -f /etc/systemd/system/xray-redir.service.d/limit.conf
 rm -f /etc/needrestart/conf.d/99-xl2tpd-no-restart.conf
 # xray 内核留着不删。删了就得每次重跑都重新下 36MB，网络一抖这台机器当场变下线。
 # 版本对不上时第 7 步会重下。
@@ -357,33 +362,75 @@ apt-get update -qq || die "apt-get update 失败（网络或软件源问题？�
 apt-get install -y -qq \
     -o Dpkg::Options::=--force-confdef \
     -o Dpkg::Options::=--force-confold \
-    xl2tpd ppp iptables-persistent curl unzip || die "apt-get install 失败"
+    xl2tpd ppp iptables-persistent curl unzip nftables || die "apt-get install 失败"
+
+# 仅使用 nft CLI 挂载独立的 table ip l2tp_ttl；必须禁用 nftables.service，
+# 否则重启时空的 /etc/nftables.conf 会 flush ruleset 清空 iptables-nft 规则。
+systemctl disable --now nftables.service >/dev/null 2>&1 || true
 
 [[ -x /usr/sbin/xl2tpd ]] || die "装完了却找不到 /usr/sbin/xl2tpd"
-ok "xl2tpd / ppp / iptables-persistent / curl / unzip 就位"
+ok "xl2tpd / ppp / iptables-persistent / curl / unzip / nftables CLI 就位"
+
+mkdir -p /etc/modules-load.d
+printf 'nf_conntrack\n' > "$CONNTRACK_MOD_CONF"
+modprobe nf_conntrack 2>/dev/null || true
+
+if ! modprobe l2tp_ppp 2>/dev/null; then
+    KREL="$(uname -r)"
+    if apt-cache show "linux-modules-extra-${KREL}" >/dev/null 2>&1; then
+        apt-get install -y -qq \
+            -o Dpkg::Options::=--force-confdef \
+            -o Dpkg::Options::=--force-confold \
+            "linux-modules-extra-${KREL}" || warn "linux-modules-extra-${KREL} 安装失败，xl2tpd 将退回用户态"
+        modprobe l2tp_ppp 2>/dev/null || true
+    fi
+fi
+if has_out -E '^l2tp_ppp[[:space:]]' lsmod; then
+    printf 'l2tp_ppp\n' > "$L2TP_MOD_CONF"
+    ok "l2tp_ppp 内核模块已加载并持久化（xl2tpd 走内核数据面）"
+else
+    warn "未检测到 l2tp_ppp 模块，xl2tpd 将退回用户态转发"
+fi
 
 # ---------------------------------------------------------------- 3. 内核参数
 
-step "内核参数"
+step "内核参数与日志限容"
 
 MEM_KB="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 0)"
-if [[ $MEM_KB =~ ^[0-9]+$ ]] && (( MEM_KB >= 1500000 )); then
-    UDP_BUF_MAX=8388608
+if [[ $MEM_KB =~ ^[0-9]+$ ]] && (( MEM_KB >= 3000000 )); then
+    UDP_BUF_MAX=16777216
     UDP_BUF_DEF=2097152
+    NETDEV_BACKLOG=8192
+    CONNTRACK_MAX=524288
+elif [[ $MEM_KB =~ ^[0-9]+$ ]] && (( MEM_KB >= 1500000 )); then
+    UDP_BUF_MAX=16777216
+    UDP_BUF_DEF=2097152
+    NETDEV_BACKLOG=8192
+    CONNTRACK_MAX=262144
 else
-    UDP_BUF_MAX=4194304
+    UDP_BUF_MAX=8388608
     UDP_BUF_DEF=1048576
+    NETDEV_BACKLOG=4096
+    CONNTRACK_MAX=262144
 fi
 
 cat > "$SYSCTL_CONF" <<EOF
 # 由 l2tp_deploy.sh 管理，请勿手工编辑
 net.ipv4.ip_forward = 1
+net.ipv4.conf.all.rp_filter = 2
+net.ipv4.conf.default.rp_filter = 2
 net.core.default_qdisc = fq
 net.ipv4.tcp_congestion_control = bbr
+net.ipv4.tcp_slow_start_after_idle = 0
 net.core.rmem_max = ${UDP_BUF_MAX}
 net.core.wmem_max = ${UDP_BUF_MAX}
 net.core.rmem_default = ${UDP_BUF_DEF}
 net.core.wmem_default = ${UDP_BUF_DEF}
+net.core.netdev_max_backlog = ${NETDEV_BACKLOG}
+net.netfilter.nf_conntrack_max = ${CONNTRACK_MAX}
+net.netfilter.nf_conntrack_udp_timeout = 60
+net.netfilter.nf_conntrack_udp_timeout_stream = 180
+net.ipv4.ip_local_port_range = 10240 65535
 EOF
 
 # 镜像里别的 sysctl 文件可能有错，会让 --system 返回非零；算数的是下面的实际值。
@@ -409,12 +456,29 @@ CUR_RMEM="$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)"
 CUR_WMEM="$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)"
 if [[ $CUR_RMEM =~ ^[0-9]+$ && $CUR_WMEM =~ ^[0-9]+$ ]] \
    && (( CUR_RMEM >= UDP_BUF_MAX && CUR_WMEM >= UDP_BUF_MAX )); then
-    ok "UDP 缓冲生效（rmem/wmem max=$((UDP_BUF_MAX/1048576))MB, default=$((UDP_BUF_DEF/1048576))MB）"
+    ok "UDP 缓冲生效（rmem/wmem max=$((UDP_BUF_MAX/1048576))MB, default=$((UDP_BUF_DEF/1048576))MB, backlog=${NETDEV_BACKLOG}）"
 else
     warn "UDP 缓冲未达预期（当前 rmem_max=${CUR_RMEM} wmem_max=${CUR_WMEM}，预期 >=${UDP_BUF_MAX}）"
     grep -rl '^[[:space:]]*net\.core\.[rw]mem_' /etc/sysctl.conf /etc/sysctl.d 2>/dev/null \
         | sed 's/^/        /' || true
 fi
+
+CUR_CTMAX="$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null || echo 0)"
+if [[ $CUR_CTMAX =~ ^[0-9]+$ ]] && (( CUR_CTMAX >= CONNTRACK_MAX )); then
+    ok "conntrack 上限生效（nf_conntrack_max=${CUR_CTMAX}，UDP 超时 60/180s）"
+else
+    warn "conntrack 上限未达预期（当前 ${CUR_CTMAX}，预期 >=${CONNTRACK_MAX}；请确认 nf_conntrack 模块已加载）"
+fi
+
+mkdir -p /etc/systemd/journald.conf.d
+cat > "$JOURNALD_CONF" <<'EOF'
+[Journal]
+SystemMaxUse=100M
+MaxRetentionSec=7day
+EOF
+systemctl restart systemd-journald >/dev/null 2>&1 || true
+journalctl --vacuum-size=100M >/dev/null 2>&1 || true
+ok "journald 日志上限已设为 100M / 7天"
 
 # ---------------------------------------------------------------- 4. L2TP 配置
 
@@ -444,8 +508,8 @@ nodefaultroute
 mtu ${MTU}
 mru ${MTU}
 
-lcp-echo-interval 30
-lcp-echo-failure 4
+lcp-echo-interval 10
+lcp-echo-failure 6
 EOF
 chmod 600 "$PPP_CONF"
 conf_set VPN_ID "$VPN_ID"
@@ -625,7 +689,8 @@ if [[ $UDP_MODE == tproxy ]]; then
       "port": ${TCP_PORT},
       "protocol": "dokodemo-door",
       "settings": { "network": "tcp", "followRedirect": true },
-      "streamSettings": { "sockopt": { "tproxy": "redirect" } }
+      "streamSettings": { "sockopt": { "tproxy": "redirect" } },
+      "sniffing": { "enabled": false }
     },
     {
       "tag": "udp-tproxy",
@@ -633,13 +698,15 @@ if [[ $UDP_MODE == tproxy ]]; then
       "port": ${UDP_PORT},
       "protocol": "dokodemo-door",
       "settings": { "network": "udp", "followRedirect": true },
-      "streamSettings": { "sockopt": { "tproxy": "tproxy" } }
+      "streamSettings": { "sockopt": { "tproxy": "tproxy" } },
+      "sniffing": { "enabled": false }
     }
   ],
-  "outbounds": [ { "protocol": "freedom", "tag": "direct" } ]
+  "outbounds": [ { "protocol": "freedom", "tag": "direct", "settings": { "domainStrategy": "AsIs" } } ]
 }
 EOF
-    ok "config.json（TCP ${TCP_PORT} / UDP ${UDP_PORT}，access=none）"
+    "$XRAY_DIR/xray" run -test -c "$XRAY_DIR/config.json" >/dev/null || die "xray 配置校验失败"
+    ok "config.json（TCP ${TCP_PORT} / UDP ${UDP_PORT}，access=none，sniffing=false）"
 else
     cat > "$XRAY_DIR/config.json" <<EOF
 {
@@ -651,16 +718,20 @@ else
       "port": ${TCP_PORT},
       "protocol": "dokodemo-door",
       "settings": { "network": "tcp", "followRedirect": true },
-      "streamSettings": { "sockopt": { "tproxy": "redirect" } }
+      "streamSettings": { "sockopt": { "tproxy": "redirect" } },
+      "sniffing": { "enabled": false }
     }
   ],
-  "outbounds": [ { "protocol": "freedom", "tag": "direct" } ]
+  "outbounds": [ { "protocol": "freedom", "tag": "direct", "settings": { "domainStrategy": "AsIs" } } ]
 }
 EOF
-    ok "config.json（仅 TCP ${TCP_PORT}，UDP_MODE=kernel，access=none）"
+    "$XRAY_DIR/xray" run -test -c "$XRAY_DIR/config.json" >/dev/null || die "xray 配置校验失败"
+    ok "config.json（仅 TCP ${TCP_PORT}，UDP_MODE=kernel，access=none，sniffing=false）"
 fi
 
 # ---- 7.3 防火墙脚本：网段在本机算好写死，不靠运行时猜
+DEFAULT_WAN="$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}' || true)"
+DEFAULT_WAN="${DEFAULT_WAN:-eth0}"
 {
     echo '#!/bin/bash'
     echo '# Transparent re-origination for L2TP clients.'
@@ -668,11 +739,18 @@ fi
     echo '# 由 l2tp_deploy.sh 生成，勿手工编辑。只增不删，永不 flush 任何链。'
     echo 'set -u'
     echo
-    printf 'SUBNET=%q\n'   "$VPN_CIDR"
-    printf 'TCP_PORT=%s\n'  "$TCP_PORT"
-    printf 'UDP_PORT=%s\n'  "$UDP_PORT"
-    printf 'UDP_MODE=%q\n'  "$UDP_MODE"
+    printf 'SUBNET=%q\n'      "$VPN_CIDR"
+    printf 'TCP_PORT=%s\n'     "$TCP_PORT"
+    printf 'UDP_PORT=%s\n'     "$UDP_PORT"
+    printf 'UDP_MODE=%q\n'     "$UDP_MODE"
+    printf 'DEFAULT_WAN=%q\n'  "$DEFAULT_WAN"
     cat <<'BODY'
+
+get_wan() {
+  local w
+  w=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
+  echo "${w:-$DEFAULT_WAN}"
+}
 
 apply_one() {
   local table="$1"; shift
@@ -684,16 +762,32 @@ del_one() {
   while iptables -t "$table" -D "$@" 2>/dev/null; do :; done
 }
 
+clean_legacy_tproxy() {
+  del_one mangle PREROUTING -s "$SUBNET" -p udp -j TPROXY --on-port "$UDP_PORT" --on-ip 0.0.0.0 --tproxy-mark 0x1/0x1
+  del_one mangle PREROUTING -s "$SUBNET" -d 10.0.0.0/8 -j RETURN
+  del_one mangle PREROUTING -s "$SUBNET" -m addrtype --dst-type LOCAL -j RETURN
+  del_one filter INPUT -p udp --dport "$UDP_PORT" ! -s "$SUBNET" -j DROP
+  del_one filter INPUT ! -s "$SUBNET" -p udp -m udp --dport "$UDP_PORT" -j DROP
+  if ip route show table 100 2>/dev/null | grep -qE '^(local default|local 0\.0\.0\.0/0).*dev lo'; then
+    while ip rule del fwmark 1 lookup 100 2>/dev/null; do :; done
+    ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null || true
+  fi
+}
+
 apply() {
+  local wan
+  wan=$(get_wan)
+
   # TCP -> REDIRECT。两条 RETURN 必须排在动作规则前面。
   apply_one nat PREROUTING -s "$SUBNET" -m addrtype --dst-type LOCAL -j RETURN
   apply_one nat PREROUTING -s "$SUBNET" -d 10.0.0.0/8 -j RETURN
   apply_one nat PREROUTING -s "$SUBNET" -p tcp -j REDIRECT --to-ports "$TCP_PORT"
 
-  # TCP 监听端口只对隧道内开放
+  # TCP 监听端口只对隧道内开放（保持 -A 追加，不顶掉同机 wg0 的 -I INPUT 1 ACCEPT）
   apply_one filter INPUT -p tcp --dport "$TCP_PORT" ! -s "$SUBNET" -j DROP
 
-  if [[ ${UDP_MODE:-tproxy} == tproxy ]]; then
+  if [[ ${UDP_MODE:-kernel} == tproxy ]]; then
+    command -v nft >/dev/null 2>&1 && nft delete table ip l2tp_ttl 2>/dev/null || true
     # UDP -> TPROXY（UDP 的 REDIRECT 拿不到原始目的地址，只能用 TPROXY）
     apply_one mangle PREROUTING -s "$SUBNET" -m addrtype --dst-type LOCAL -j RETURN
     apply_one mangle PREROUTING -s "$SUBNET" -d 10.0.0.0/8 -j RETURN
@@ -703,13 +797,25 @@ apply() {
 
     # TPROXY 的落地条件：mark 0x1 的包查 table 100，table 100 里 default 指向本机 lo。
     ip rule show | grep -q 'fwmark 0x1 lookup 100' || ip rule add fwmark 1 lookup 100
-    # 实际显示是 `local default dev lo`，不是 `local 0.0.0.0/0`；两种都认。
     ip route show table 100 2>/dev/null | grep -qE '^(local default|local 0\.0\.0\.0/0)' \
       || ip route add local 0.0.0.0/0 dev lo table 100
   else
-    # UDP_MODE=kernel：不进用户态 xray，仅把出站 UDP 的 TTL 统一成 64 以抹平多跳特征。
-    if ! apply_one mangle POSTROUTING -s "$SUBNET" -p udp -j TTL --ttl-set 64 2>/dev/null; then
-      echo "WARN: 内核不支持 xt_HL (TTL target)，跳过 UDP TTL=64 重写" >&2
+    # UDP_MODE=kernel：清理历史 TPROXY 残留，用独立原生 nft 表将出站 UDP TTL 统一为 64。
+    clean_legacy_tproxy
+    if command -v nft >/dev/null 2>&1 && [[ -n $wan ]]; then
+      del_one mangle POSTROUTING -s "$SUBNET" -p udp -j TTL --ttl-set 64 2>/dev/null || true
+      nft -f - <<NFT
+table ip l2tp_ttl
+delete table ip l2tp_ttl
+table ip l2tp_ttl {
+    chain postrouting {
+        type filter hook postrouting priority mangle; policy accept;
+        oifname "$wan" meta l4proto udp ip saddr $SUBNET counter ip ttl set 64
+    }
+}
+NFT
+    elif ! apply_one mangle POSTROUTING -s "$SUBNET" -p udp -j TTL --ttl-set 64 2>/dev/null; then
+      echo "WARN: 内核不支持 xt_HL 且缺少 nft，跳过 UDP TTL=64 重写" >&2
     fi
   fi
 }
@@ -720,18 +826,11 @@ remove() {
   del_one nat PREROUTING -s "$SUBNET" -m addrtype --dst-type LOCAL -j RETURN
 
   del_one mangle POSTROUTING -s "$SUBNET" -p udp -j TTL --ttl-set 64 2>/dev/null || true
+  command -v nft >/dev/null 2>&1 && nft delete table ip l2tp_ttl 2>/dev/null || true
 
-  del_one mangle PREROUTING -s "$SUBNET" -p udp -j TPROXY --on-port "$UDP_PORT" --tproxy-mark 0x1/0x1
-  del_one mangle PREROUTING -s "$SUBNET" -d 10.0.0.0/8 -j RETURN
-  del_one mangle PREROUTING -s "$SUBNET" -m addrtype --dst-type LOCAL -j RETURN
-
-  del_one filter INPUT -p udp --dport "$UDP_PORT" ! -s "$SUBNET" -j DROP
   del_one filter INPUT -p tcp --dport "$TCP_PORT" ! -s "$SUBNET" -j DROP
-
-  if [[ ${UDP_MODE:-tproxy} == tproxy ]]; then
-    ip rule del fwmark 1 lookup 100 2>/dev/null || true
-    ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null || true
-  fi
+  del_one filter INPUT ! -s "$SUBNET" -p tcp -m tcp --dport "$TCP_PORT" -j DROP
+  clean_legacy_tproxy
 }
 
 status() {
@@ -739,6 +838,7 @@ status() {
   echo "--- mangle PREROUTING ---";  iptables -t mangle -S PREROUTING
   echo "--- mangle POSTROUTING ---"; iptables -t mangle -S POSTROUTING
   echo "--- filter INPUT ---";       iptables -t filter -S INPUT
+  echo "--- nft l2tp_ttl ---";       command -v nft >/dev/null 2>&1 && (nft list table ip l2tp_ttl 2>/dev/null || echo "(absent)") || echo "(no nft)"
   echo "--- ip rule ---";            ip rule show
   echo "--- table 100 ---";          ip route show table 100
 }
@@ -774,7 +874,7 @@ ExecStart=/opt/xray-redir/xray run -c /opt/xray-redir/config.json
 # 显式清理在 l2tp_deploy.sh 擦除步骤或手工执行 l2tp-redir-firewall.sh remove 时完成。
 Restart=always
 RestartSec=2
-LimitNOFILE=65535
+LimitNOFILE=1048576
 
 [Install]
 WantedBy=multi-user.target
@@ -929,11 +1029,26 @@ if [[ $UDP_MODE == tproxy ]]; then
         bad "table 100 缺 local 路由 —— mark 过的包无处可去"
     fi
 else
-    if has_out -F "--ttl-set 64" iptables -t mangle -S POSTROUTING; then
+    if has_out -F "ip ttl set 64" nft list table ip l2tp_ttl; then
+        ok "nft table ip l2tp_ttl 有 UDP TTL=64 重写"
+    elif has_out -F "--ttl-set 64" iptables -t mangle -S POSTROUTING; then
         ok "mangle POSTROUTING 有 UDP TTL=64 重写"
     else
-        warn "mangle POSTROUTING 没有 TTL=64 规则（内核可能缺少 xt_HL 模块，不影响基本连通）"
+        warn "未检测到 UDP TTL=64 重写规则"
     fi
+fi
+
+if ! systemctl is-enabled --quiet nftables.service 2>/dev/null \
+   && ! systemctl is-active --quiet nftables.service 2>/dev/null; then
+    ok "nftables.service 已禁用（重启不会清空 iptables-nft 规则）"
+else
+    bad "nftables.service 处于启用/运行状态 —— 重启会清掉 iptables 规则"
+fi
+
+if has_out -E '^l2tp_ppp[[:space:]]' lsmod; then
+    ok "l2tp_ppp 内核模块已加载（内核态 L2TP 转发）"
+else
+    warn "l2tp_ppp 未加载，xl2tpd 当前在用户态转发"
 fi
 
 if has_out -F "$VPN_CIDR" iptables -t nat -S POSTROUTING; then
@@ -950,10 +1065,11 @@ if [[ $UDP_MODE == tproxy ]]; then
         bad "rules.v4 里缺接管规则 —— 重启后开机窗口内流量会直接出网"
     fi
 else
-    if grep -q -- '--to-ports' /etc/iptables/rules.v4 2>/dev/null; then
-        ok "规则已落到 /etc/iptables/rules.v4（重启后开机即接管，不会漏）"
+    if grep -q -- '--to-ports' /etc/iptables/rules.v4 2>/dev/null \
+       && ! grep -qE '(12346|TPROXY)' /etc/iptables/rules.v4 2>/dev/null; then
+        ok "规则已落到 /etc/iptables/rules.v4（仅 TCP REDIRECT，无 12346/TPROXY 残留）"
     else
-        bad "rules.v4 里缺 REDIRECT 规则 —— 重启后开机窗口内 TCP 流量会直接出网"
+        bad "rules.v4 缺 REDIRECT 或仍残留旧 12346/TPROXY 规则"
     fi
 fi
 

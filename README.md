@@ -28,7 +28,7 @@ bash <(curl -sL https://raw.githubusercontent.com/farmer718/L2TP/main/nat_a_entr
 | 要求 | 说明 |
 |---|---|
 | Debian / Ubuntu | 走 apt；需要 systemd |
-| pppd + `/dev/ppp` | `apt` 装 `xl2tpd` 时会带上 `ppp`。**不需要** `l2tp_ppp` 内核模块 |
+| `pppd` + `/dev/ppp` + `l2tp_ppp` | `apt` 装 `xl2tpd` 时会带上 `ppp`，缺 `l2tp_ppp` 时自动尝试补装 `linux-modules-extra-$(uname -r)` 启用内核转发 |
 | root | 脚本会检查，不是 root 直接拒绝 |
 | 能连软件源 | 装包用（`curl` / `unzip` 也会一起装上） |
 | 能连 GitHub | 只在 `/opt/xray-redir/xray` 缺失或版本不是 26.3.27 时才下载（~36MB，`XTLS/Xray-core`） |
@@ -46,8 +46,8 @@ bash <(curl -sL https://raw.githubusercontent.com/farmer718/L2TP/main/nat_a_entr
 | 用户名 | farmer |
 | 密码 | chp1qaz!QAZ |
 | xray 版本 | 26.3.27，装在 `/opt/xray-redir` |
-| 接管模式 | TCP 12345（REDIRECT → `freedom`）；UDP 默认走内核直出 + `TTL=64`（`UDP_MODE=kernel`），可选 `UDP_MODE=tproxy` 走 UDP 12346 |
-| UDP 缓冲 | 自动写入 `sysctl`：内存 ≥1.5G 用 `8MB/2MB`（max/default），小内存用 `4MB/1MB` |
+| 接管模式 | TCP 12345（REDIRECT → `freedom`，`LimitNOFILE=1048576`、`sniffing=false`、`domainStrategy=AsIs`）；UDP 默认走内核直出 + 原生 `nft table ip l2tp_ttl` `TTL=64`（`UDP_MODE=kernel`），可选 `UDP_MODE=tproxy` 走 UDP 12346 |
+| 内核与日志调优 | 自动写入 `zz-l2tp.conf` 与 `conntrack.conf`：`<1.5G` 用 `8MB/1MB`、`backlog=4096`、`ctmax=262144`；`1.5~3G` 用 `16MB/2MB`、`backlog=8192`、`ctmax=262144`；`≥3G` `ctmax=524288`（含 `rp_filter=2`、`slow_start_after_idle=0`、`udp_timeout=60/180`、`journald 100M/7天`） |
 
 `VPN_ID` 决定用哪个 `10.10.x.0/24` 网段。**每次运行都会问一次**，默认值按这个顺序取：
 
@@ -73,7 +73,7 @@ L2TP 那层：服务 active / 端口监听 / `ip_forward` / NAT 规则 / unit �
 unit 是否声明 `RuntimeDirectory=xl2tpd` / **`chap-secrets` 里有没有账号**。
 
 xray 那层：服务 active / TCP 12345 在听 / nat 有 REDIRECT / 规则有没有落到 `/etc/iptables/rules.v4`；
-`UDP_MODE=kernel`（默认）另查 `mangle POSTROUTING` 的 UDP `TTL=64` 规则；
+`UDP_MODE=kernel`（默认）另查原生 `nft table ip l2tp_ttl` `TTL=64` 规则、`nftables.service` 已禁用、`l2tp_ppp` 模块与 `rules.v4` 无 12346/TPROXY 残留；
 `UDP_MODE=tproxy` 另查 UDP 12346 在听 / mangle 有 TPROXY / **`ip rule` 里有 `fwmark 0x1 lookup 100`** / table 100 有 local 路由 / networkd 开关是否生效。
 
 有 ✘ 就以**非 0** 退出。不会再出现"打印了部署完成但其实没成"。
@@ -220,8 +220,7 @@ chmod 600 /etc/ppp/chap-secrets
   最终赢家** —— 那里面有冲突的值（比如 `ip_forward = 0`）时 `zz-` 挡不住。因此脚本不假设
   谁生效，而是加载完直接读**实际值**断言，不对就列出是哪些文件在抢。
 
-  `zz-l2tp.conf` 同时会根据机器内存写入 `net.core.rmem_max` / `wmem_max` / `rmem_default` / `wmem_default`
-  （内存 ≥1.5G 设 `8MB/2MB`，否则 `4MB/1MB`），防止 Linux 默认 208 KB 小缓冲在 UDP 推流突发时触发 `UdpRcvbufErrors` 丢包。
+  `zz-l2tp.conf` 同时会根据机器内存写入 `rmem/wmem`、`netdev_max_backlog`、`nf_conntrack_max`（配合 `/etc/modules-load.d/conntrack.conf` 开机生效）、`udp_timeout=60/180`、`tcp_slow_start_after_idle=0` 与 `rp_filter=2`（`1G: 8MB/1MB/4096/262144`，`2G: 16MB/2MB/8192/262144`，`4G+: 16MB/2MB/8192/524288`），并限制 `journald` 上限 `100M / 7天`。
 
 - **`mtu/mru` 显式写 1420。**
 
@@ -235,7 +234,7 @@ chmod 600 /etc/ppp/chap-secrets
 
   - **TCP 始终走 `xray`**：靠 `nat REDIRECT` → 12345 接入 `dokodemo-door` + `freedom` 重发起，
     让后半段直连吃上落地机 BBR 与原生 MSS/指纹，显著提升跨境 TCP（如 RTMP）抗抖动能力。
-  - **UDP 默认走内核直出（`UDP_MODE=kernel`）**：UDP 吃不到 BBR 加速，进用户态 TPROXY 反而多出两次内核↔用户态拷贝和 Go GC 抖动，在 1 核机高并发时易成为卡顿隐患。默认改为纯内核 `MASQUERADE` + `iptables -t mangle -A POSTROUTING -s "$SUBNET" -p udp -j TTL --ttl-set 64` 抹平跳数，**零拷贝、零用户态抖动**，也不占用 `fwmark 1 / table 100`。
+  - **UDP 默认走内核直出（`UDP_MODE=kernel`）**：UDP 吃不到 BBR 加速，进用户态 TPROXY 反而多出两次内核↔用户态拷贝和 Go GC 抖动，在 1 核机高并发时易成为卡顿隐患。默认改为纯内核 `MASQUERADE` + 独立原生 `nft table ip l2tp_ttl`（`ip ttl set 64`，避免缺 `xt_HL` 模块时静默失效；同时禁用 `nftables.service` 防重启清空规则），**零拷贝、零用户态抖动**，也不占用 `fwmark 1 / table 100`。
   - **按需切换 `UDP_MODE=tproxy`**：如果确实需要让 UDP 也进 xray（如分流/链式出站），传 `UDP_MODE=tproxy` 即可启用 `mangle TPROXY --on-port 12346 --tproxy-mark 0x1/0x1`（依赖 `ip rule add fwmark 1 lookup 100` 与 `table 100`）。
   - **关闭 xray access 日志 + 安全重启顺序**：`config.json` 固定设 `"access": "none"`，避免 1 核机被海量连接日志打满 journald；部署时先启 `xray-redir` 再启 `xl2tpd`，且 unit 不再配 `ExecStopPost remove`，防止 xray 崩溃重启的 2 秒窗口里把接管规则拆掉导致漏流。
 
